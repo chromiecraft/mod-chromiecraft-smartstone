@@ -61,7 +61,7 @@ enum Misc
     // Per-observer opt-outs (1 = hide that override category from this player).
     SETTING_HIDE_COSTUMES = 2, // costume morphs
     SETTING_HIDE_FORMS    = 3, // druid / shaman form-display perks
-    SETTING_HIDE_MINIONS  = 4  // warlock pet / feral-spirit display perks
+    SETTING_HIDE_MINIONS  = 4  // pet / guardian display perks
 };
 
 // Per-player slot indices for class display-override namespaces.
@@ -78,6 +78,13 @@ enum DruidFormSlot
     DRUID_FORM_MOONKIN = 6,
     MAX_DRUID_FORM_SLOTS
 };
+
+// Druid form slot value for "keep the druid's own model" (Astral Form), which
+// also wears SPELL_ASTRAL_FORM_VISUAL while in Moonkin Form.
+constexpr uint32 FORM_DISPLAY_OWN_MODEL   = 0xFFFFFFFF;
+constexpr uint32 SPELL_ASTRAL_FORM_VISUAL = 22650; // Ghost Visual, hidden cosmetic aura
+
+constexpr uint32 SPELL_GHOST_WOLF = 2645;
 
 enum ShamanFormSlot
 {
@@ -98,6 +105,28 @@ enum ShamanGuardianSlot
 {
     SHAMAN_GUARDIAN_FERAL_SPIRIT = 0,
     MAX_SHAMAN_GUARDIAN_SLOTS
+};
+
+// The ghoul slot also covers the Master of Ghouls ghoul, which is a real Pet.
+enum DeathKnightGuardianSlot
+{
+    DK_GUARDIAN_GHOUL             = 0,
+    DK_GUARDIAN_ARMY_OF_THE_DEAD  = 1,
+    MAX_DK_GUARDIAN_SLOTS
+};
+
+enum MageGuardianSlot
+{
+    MAGE_GUARDIAN_WATER_ELEMENTAL = 0,
+    MAX_MAGE_GUARDIAN_SLOTS
+};
+
+// Skins for what a mage's spell turns its target into.
+enum MageSpellSlot
+{
+    MAGE_SPELL_POLYMORPH      = 0, // displayId; sheep Polymorph ranks only
+    MAGE_SPELL_WILD_POLYMORPH = 1, // 1 = roll a random Polymorph skin per cast
+    MAX_MAGE_SPELL_SLOTS
 };
 
 enum WarlockPetSlot
@@ -168,6 +197,10 @@ enum UtilActions
     SMARTSTONE_ACTION_TOGGLE_ANNOUNCE_ARENA        = 30,
     SMARTSTONE_ACTION_TOGGLE_ANNOUNCE_PVP_START    = 31,
     SMARTSTONE_ACTION_TOGGLE_ANNOUNCE_AUTOBROADCAST = 32,
+    SMARTSTONE_ACTION_RESET_GHOUL                  = 33,
+    SMARTSTONE_ACTION_RESET_WATER_ELEMENTAL        = 34,
+    SMARTSTONE_ACTION_RESET_ARMY_OF_THE_DEAD       = 35,
+    SMARTSTONE_ACTION_RESET_POLYMORPH              = 36,
     MAX_SMARTSTONE_ACTIONS
 };
 
@@ -376,6 +409,11 @@ enum SmartstonePerkEffect : uint8
     PERK_EFFECT_SHAMAN_FERAL_SPIRIT    = 15,
     PERK_EFFECT_PRIEST_SPIRIT_OF_REDEMPTION = 16,
     PERK_EFFECT_PRIEST_SHADOWFORM           = 17,
+    PERK_EFFECT_DK_GHOUL                    = 18,
+    PERK_EFFECT_MAGE_WATER_ELEMENTAL        = 19,
+    PERK_EFFECT_DK_ARMY_OF_THE_DEAD         = 20,
+    PERK_EFFECT_MAGE_POLYMORPH              = 21,
+    PERK_EFFECT_MAGE_WILD_POLYMORPH         = 22, // unlocked by owning every PERK_EFFECT_MAGE_POLYMORPH perk
 };
 
 struct SmartstonePerkData
@@ -396,7 +434,6 @@ struct SmartstoneCostumeSoundData
     uint32 Sound;
     uint8 Mode; // 1 = self only, 2 = surround
 };
-
 struct SmartstoneMenuState
 {
     uint16 currentPage;
@@ -506,6 +543,26 @@ public:
     // native minion display id).
     [[nodiscard]] bool GetActiveFormPerkSubstitute(Player* player, uint32& canonicalModel) const;
     [[nodiscard]] bool GetActiveMinionPerkSubstitute(Creature* creature, uint32& nativeDisplay) const;
+    [[nodiscard]] bool GetActivePolymorphPerkSubstitute(Unit* unit, uint32& sheepModel) const;
+
+    // The skin a mage's Polymorph should show (a random one with Wild
+    // Polymorph), or 0 for the sheep.
+    [[nodiscard]] uint32 GetPolymorphSkin(Player* mage) const;
+
+    // Perk unlock check, including Wild Polymorph's own rule.
+    [[nodiscard]] bool IsPerkUnlocked(Player* player, uint32 perkId) const;
+
+    // Owner's stored skin for a perk minion (warlock pet, spirit wolf, ghoul,
+    // water elemental), or 0. Sets `effect` for the scale lookup.
+    [[nodiscard]] uint32 GetMinionPerkDisplay(Creature const* minion, uint8& effect) const;
+
+    // Apply the owner's minion skin, or restore the native model when none is
+    // set. BG / arena always keep the native model.
+    void RefreshMinionPerkDisplay(Creature* minion) const;
+    void RefreshControlledMinionPerkDisplays(Unit* owner) const;
+
+    // True when `shownDisplay` is the stored skin or one of its rolled variants.
+    [[nodiscard]] bool IsMinionPerkModel(uint32 skinDisplay, uint32 shownDisplay) const;
 
     // Re-send nearby overridden units to `observer` so a toggle applies at once.
     void RefreshSmartstoneVisibilityFor(Player* observer) const;
@@ -791,6 +848,40 @@ public:
         return player->GetPlayerSetting(ModName + "#warlock_pet", slot).value;
     }
 
+    void SetDeathKnightGuardianDisplay(Player* player, uint8 slot, uint32 displayId)
+    {
+        player->UpdatePlayerSetting(ModName + "#dk_guardian", slot, displayId);
+    }
+    [[nodiscard]] uint32 GetDeathKnightGuardianDisplay(Player* player, uint8 slot) const
+    {
+        return player->GetPlayerSetting(ModName + "#dk_guardian", slot).value;
+    }
+
+    void SetMageGuardianDisplay(Player* player, uint8 slot, uint32 displayId)
+    {
+        player->UpdatePlayerSetting(ModName + "#mage_guardian", slot, displayId);
+    }
+    [[nodiscard]] uint32 GetMageGuardianDisplay(Player* player, uint8 slot) const
+    {
+        return player->GetPlayerSetting(ModName + "#mage_guardian", slot).value;
+    }
+
+    void SetMageSpellDisplay(Player* player, uint8 slot, uint32 displayId)
+    {
+        player->UpdatePlayerSetting(ModName + "#mage_spell", slot, displayId);
+    }
+    [[nodiscard]] uint32 GetMageSpellDisplay(Player* player, uint8 slot) const
+    {
+        return player->GetPlayerSetting(ModName + "#mage_spell", slot).value;
+    }
+
+    // Sheep Polymorph ranks the Polymorph skin replaces; other variants
+    // (pig, turtle, cat, ...) are deliberate picks and keep their model.
+    [[nodiscard]] static bool IsSheepPolymorph(uint32 spellId)
+    {
+        return spellId == 118 || spellId == 12824 || spellId == 12825 || spellId == 12826;
+    }
+
     // Composite key for PerkScaleOverrides. Scale depends on the render
     // context, not just the model: the same creature displayId worn as a
     // player shapeshift vs. summoned as a guardian needs different scales.
@@ -844,6 +935,8 @@ public:
         if (!player)
             return;
 
+        UpdateAstralFormVisual(player);
+
         ShapeshiftForm form = player->GetShapeshiftForm();
         uint8 currentSlot;
         uint32 spellId;
@@ -872,10 +965,33 @@ public:
     // are currently shapeshifted. Used on login / map change, where the
     // engine reapplies the form aura after our AuraScript would normally
     // fire — causing the default model to overwrite our override.
+    // Display a stored druid form value resolves to on this player.
+    [[nodiscard]] static uint32 ResolveFormDisplay(Player* player, uint32 stored)
+    {
+        return stored == FORM_DISPLAY_OWN_MODEL ? player->GetNativeDisplayId() : stored;
+    }
+
+    // Astral Form's ghost glow is worn only while in Moonkin Form with that skin
+    // (and never in BG / arena). The aura is saved with the character, so this
+    // also clears a stale one after relogs, teleports and skin changes.
+    void UpdateAstralFormVisual(Player* player) const
+    {
+        bool const wanted = player->GetShapeshiftForm() == FORM_MOONKIN
+            && !player->InBattleground() && !player->InArena()
+            && GetDruidFormDisplay(player, DRUID_FORM_MOONKIN) == FORM_DISPLAY_OWN_MODEL;
+
+        if (!wanted)
+            player->RemoveAurasDueToSpell(SPELL_ASTRAL_FORM_VISUAL);
+        else if (!player->HasAura(SPELL_ASTRAL_FORM_VISUAL))
+            player->AddAura(SPELL_ASTRAL_FORM_VISUAL, player);
+    }
+
     void ReapplyActiveDruidFormDisplay(Player* player)
     {
         if (!player)
             return;
+
+        UpdateAstralFormVisual(player);
 
         ShapeshiftForm form = player->GetShapeshiftForm();
         uint8 slot;
@@ -905,7 +1021,7 @@ public:
         }
 
         if (uint32 displayId = GetDruidFormDisplay(player, slot))
-            player->SetDisplayId(displayId, GetEffectivePerkScale(effect, displayId));
+            player->SetDisplayId(ResolveFormDisplay(player, displayId), GetEffectivePerkScale(effect, displayId));
     }
 
     // Shaman counterpart of RestoreDefaultFormDisplay. Currently only one
@@ -919,7 +1035,7 @@ public:
         if (form != FORM_GHOSTWOLF || slot != SHAMAN_FORM_GHOST_WOLF)
             return;
 
-        if (uint32 model = player->GetModelForForm(form, 2645)) // Ghost Wolf
+        if (uint32 model = player->GetModelForForm(form, SPELL_GHOST_WOLF))
             player->SetDisplayId(model, 1.0f);
     }
 
@@ -935,7 +1051,7 @@ public:
 
         if (player->InBattleground() || player->InArena())
         {
-            if (uint32 model = player->GetModelForForm(FORM_GHOSTWOLF, 2645))
+            if (uint32 model = player->GetModelForForm(FORM_GHOSTWOLF, SPELL_GHOST_WOLF))
                 player->SetDisplayId(model, 1.0f);
             return;
         }
@@ -995,6 +1111,7 @@ public:
     std::unordered_map<uint32, std::vector<SmartstoneService>> Services;
     std::unordered_map<uint32, std::vector<SmartstonePerkData>> Perks;
     std::unordered_map<uint64, float> PerkScaleOverrides; // PerkScaleKey(effect, displayId) -> scale
+    std::vector<std::pair<uint32, uint32>> PolymorphSkins; // (perk Id, displayId) of every Polymorph skin perk
     std::unordered_map<ObjectGuid, std::vector<SmartstoneMenuState>> MenuStateHolder;
     std::map<uint32, std::list<SmartstoneServiceExpireInfo>> ServiceExpireInfo;
 

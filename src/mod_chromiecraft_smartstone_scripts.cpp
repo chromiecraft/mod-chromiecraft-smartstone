@@ -377,9 +377,32 @@ public:
                     case SMARTSTONE_ACTION_RESET_FERAL_SPIRITS:
                     {
                         sSmartstone->SetShamanGuardianDisplay(player, SHAMAN_GUARDIAN_FERAL_SPIRIT, 0);
-                        // Spirit wolves are short-lived guardians; we don't
-                        // bother live-reverting them — the next cast will
-                        // show the default model.
+                        sSmartstone->RefreshControlledMinionPerkDisplays(player);
+                        break;
+                    }
+                    case SMARTSTONE_ACTION_RESET_GHOUL:
+                    {
+                        sSmartstone->SetDeathKnightGuardianDisplay(player, DK_GUARDIAN_GHOUL, 0);
+                        sSmartstone->RefreshControlledMinionPerkDisplays(player);
+                        break;
+                    }
+                    case SMARTSTONE_ACTION_RESET_ARMY_OF_THE_DEAD:
+                    {
+                        sSmartstone->SetDeathKnightGuardianDisplay(player, DK_GUARDIAN_ARMY_OF_THE_DEAD, 0);
+                        sSmartstone->RefreshControlledMinionPerkDisplays(player);
+                        break;
+                    }
+                    case SMARTSTONE_ACTION_RESET_POLYMORPH:
+                    {
+                        // Targets already polymorphed keep the skin until Polymorph ends.
+                        sSmartstone->SetMageSpellDisplay(player, MAGE_SPELL_POLYMORPH, 0);
+                        sSmartstone->SetMageSpellDisplay(player, MAGE_SPELL_WILD_POLYMORPH, 0);
+                        break;
+                    }
+                    case SMARTSTONE_ACTION_RESET_WATER_ELEMENTAL:
+                    {
+                        sSmartstone->SetMageGuardianDisplay(player, MAGE_GUARDIAN_WATER_ELEMENTAL, 0);
+                        sSmartstone->RefreshControlledMinionPerkDisplays(player);
                         break;
                     }
                     case SMARTSTONE_ACTION_RESET_SPIRIT_OF_REDEMPTION:
@@ -405,12 +428,7 @@ public:
                         // out to match WarlockPetSlot starting at IMP.
                         uint8 slot = actionId - SMARTSTONE_ACTION_RESET_WARLOCK_PET_IMP;
                         sSmartstone->SetWarlockPetDisplay(player, slot, 0);
-
-                        // Live-revert if the currently-summoned pet matches
-                        // this slot — otherwise the change waits for next summon.
-                        if (Pet* pet = player->GetPet())
-                            if (Smartstone::GetWarlockPetSlotForEntry(pet->GetEntry()) == slot)
-                                pet->SetDisplayId(pet->GetNativeDisplayId());
+                        sSmartstone->RefreshControlledMinionPerkDisplays(player);
                         break;
                     }
                 }
@@ -715,7 +733,7 @@ public:
                 }
 
                 // Gate by unlock (account-setting) unless GM/debug.
-                if (!sSmartstone->IsServiceAvailable(player, "#perk", perk.Id))
+                if (!sSmartstone->IsPerkUnlocked(player, perk.Id))
                 {
                     ChatHandler(player->GetSession()).PSendModuleSysMessage(ModName, LANG_MOD_NO_ACCESS, perk.Title);
                     break;
@@ -769,18 +787,24 @@ public:
                         // lines up with WARLOCK_PET_* by construction.
                         uint8 slot = perk.Effect - PERK_EFFECT_WARLOCK_PET_IMP;
                         sSmartstone->SetWarlockPetDisplay(player, slot, perk.Value);
-
-                        // Live-apply if the matching pet is currently summoned
-                        // so the user doesn't have to dismiss + resummon.
-                        if (Pet* pet = player->GetPet())
-                            if (Smartstone::GetWarlockPetSlotForEntry(pet->GetEntry()) == slot)
-                            {
-                                pet->SetDisplayId(perk.Value);
-                                if (perk.Scale > 0.0f)
-                                    pet->SetObjectScale(perk.Scale);
-                            }
                         break;
                     }
+                    case PERK_EFFECT_DK_GHOUL:
+                        sSmartstone->SetDeathKnightGuardianDisplay(player, DK_GUARDIAN_GHOUL, perk.Value);
+                        break;
+                    case PERK_EFFECT_DK_ARMY_OF_THE_DEAD:
+                        sSmartstone->SetDeathKnightGuardianDisplay(player, DK_GUARDIAN_ARMY_OF_THE_DEAD, perk.Value);
+                        break;
+                    case PERK_EFFECT_MAGE_WATER_ELEMENTAL:
+                        sSmartstone->SetMageGuardianDisplay(player, MAGE_GUARDIAN_WATER_ELEMENTAL, perk.Value);
+                        break;
+                    case PERK_EFFECT_MAGE_POLYMORPH:
+                        sSmartstone->SetMageSpellDisplay(player, MAGE_SPELL_POLYMORPH, perk.Value);
+                        sSmartstone->SetMageSpellDisplay(player, MAGE_SPELL_WILD_POLYMORPH, 0);
+                        break;
+                    case PERK_EFFECT_MAGE_WILD_POLYMORPH:
+                        sSmartstone->SetMageSpellDisplay(player, MAGE_SPELL_WILD_POLYMORPH, 1);
+                        break;
                     default:
                         handled = false;
                         break;
@@ -788,11 +812,11 @@ public:
 
                 if (handled)
                 {
-                    // Live-apply form-skin perks if the player is already in
-                    // that form, so they don't have to re-shift to see it.
-                    // Both helpers no-op unless the matching form is active.
+                    // Live-apply to the active form and summoned minions, so the
+                    // player doesn't have to re-shift or resummon to see it.
                     sSmartstone->ReapplyActiveDruidFormDisplay(player);
                     sSmartstone->ReapplyActiveShamanFormDisplay(player);
+                    sSmartstone->RefreshControlledMinionPerkDisplays(player);
                     ChatHandler(player->GetSession()).PSendModuleSysMessage(ModName, LANG_MOD_PERK_APPLIED, perk.Title);
                 }
                 else
@@ -1142,6 +1166,27 @@ public:
                     "|TInterface/PaperDollInfoFrame/UI-GearManager-Undo:30:30:-18:0|t Reset Feral Spirit display",
                     0, sSmartstone->GetActionTypeId(ACTION_TYPE_UTIL, SMARTSTONE_ACTION_RESET_FERAL_SPIRITS), "", 0);
 
+            if (sSmartstone->GetDeathKnightGuardianDisplay(player, DK_GUARDIAN_GHOUL))
+                player->PlayerTalkClass->GetGossipMenu().AddMenuItem(menuItemIndex++, 0,
+                    "|TInterface/PaperDollInfoFrame/UI-GearManager-Undo:30:30:-18:0|t Reset Ghoul appearance",
+                    0, sSmartstone->GetActionTypeId(ACTION_TYPE_UTIL, SMARTSTONE_ACTION_RESET_GHOUL), "", 0);
+
+            if (sSmartstone->GetDeathKnightGuardianDisplay(player, DK_GUARDIAN_ARMY_OF_THE_DEAD))
+                player->PlayerTalkClass->GetGossipMenu().AddMenuItem(menuItemIndex++, 0,
+                    "|TInterface/PaperDollInfoFrame/UI-GearManager-Undo:30:30:-18:0|t Reset Army of the Dead appearance",
+                    0, sSmartstone->GetActionTypeId(ACTION_TYPE_UTIL, SMARTSTONE_ACTION_RESET_ARMY_OF_THE_DEAD), "", 0);
+
+            if (sSmartstone->GetMageGuardianDisplay(player, MAGE_GUARDIAN_WATER_ELEMENTAL))
+                player->PlayerTalkClass->GetGossipMenu().AddMenuItem(menuItemIndex++, 0,
+                    "|TInterface/PaperDollInfoFrame/UI-GearManager-Undo:30:30:-18:0|t Reset Water Elemental appearance",
+                    0, sSmartstone->GetActionTypeId(ACTION_TYPE_UTIL, SMARTSTONE_ACTION_RESET_WATER_ELEMENTAL), "", 0);
+
+            if (sSmartstone->GetMageSpellDisplay(player, MAGE_SPELL_POLYMORPH)
+                || sSmartstone->GetMageSpellDisplay(player, MAGE_SPELL_WILD_POLYMORPH))
+                player->PlayerTalkClass->GetGossipMenu().AddMenuItem(menuItemIndex++, 0,
+                    "|TInterface/PaperDollInfoFrame/UI-GearManager-Undo:30:30:-18:0|t Reset Polymorph appearance",
+                    0, sSmartstone->GetActionTypeId(ACTION_TYPE_UTIL, SMARTSTONE_ACTION_RESET_POLYMORPH), "", 0);
+
             if (sSmartstone->GetPriestFormDisplay(player, PRIEST_FORM_SPIRIT_OF_REDEMPTION))
                 player->PlayerTalkClass->GetGossipMenu().AddMenuItem(menuItemIndex++, 0,
                     "|TInterface/PaperDollInfoFrame/UI-GearManager-Undo:30:30:-18:0|t Reset Spirit of Redemption display",
@@ -1283,7 +1328,7 @@ public:
                     // a class subcategory, but check the player's class too.
                     uint32 perkCat = Smartstone::GetClassPerkCategoryForClass(player->getClass());
                     if (ParentCategoryId == perkCat
-                        && sSmartstone->IsServiceAvailable(player, "#perk", menuItem.ItemId))
+                        && sSmartstone->IsPerkUnlocked(player, menuItem.ItemId))
                         available = true;
                 }
 
@@ -1907,7 +1952,7 @@ struct npc_smartstone_vehicle : public VehicleAI
 // Server state is untouched, so other observers still see the override.
 // DISPLAYID is core-tracked; SCALE_X is opted in (players only) so resized
 // overrides don't leak their size. Minion native scale isn't recoverable, so
-// minions get display-id-only.
+// minions get display id plus weapon slots (skin variants can add weapons).
 class unit_smartstone_costume_script : public UnitScript
 {
 public:
@@ -1918,7 +1963,14 @@ public:
 
     bool ShouldTrackValuesUpdatePosByIndex(Unit const* unit, uint8 /*updateType*/, uint16 index) override
     {
-        return sSmartstone->IsDisplayOptOutEnabled() && unit->IsPlayer() && index == OBJECT_FIELD_SCALE_X;
+        if (!sSmartstone->IsDisplayOptOutEnabled())
+            return false;
+
+        if (unit->IsPlayer())
+            return index == OBJECT_FIELD_SCALE_X;
+
+        // Minion skin variants can carry weapons, sent with the display id.
+        return index >= UNIT_VIRTUAL_ITEM_SLOT_ID && index < UNIT_VIRTUAL_ITEM_SLOT_ID + MAX_EQUIPMENT_ITEMS;
     }
 
     void OnPatchValuesUpdate(Unit const* unit, ByteBuffer& valuesUpdateBuf, BuildValuesCachePosPointers& posPointers, Player* target) override
@@ -1958,12 +2010,13 @@ public:
                 return; // costumed players aren't also showing a form perk
             }
 
-            // Form perk: check the opt-out first, so GetModelForForm only runs
-            // for observers who hide forms.
+            // Form perk or Polymorph skin: check the opt-out first, so the
+            // model lookups only run for observers who hide forms.
             if (target->GetPlayerSetting(CostumeMiscNamespace, SETTING_HIDE_FORMS).value)
             {
                 uint32 canonicalModel = 0;
-                if (sSmartstone->GetActiveFormPerkSubstitute(wearer, canonicalModel))
+                if (sSmartstone->GetActiveFormPerkSubstitute(wearer, canonicalModel)
+                    || sSmartstone->GetActivePolymorphPerkSubstitute(wearer, canonicalModel))
                 {
                     patchDisplay(canonicalModel);
                     patchScaleToDefault();
@@ -1976,11 +2029,30 @@ public:
         if (Creature const* creatureConst = unit->ToCreature())
         {
             Creature* creature = const_cast<Creature*>(creatureConst);
+
+            uint32 sheepModel = 0;
+            if (target->GetPlayerSetting(CostumeMiscNamespace, SETTING_HIDE_FORMS).value
+                && sSmartstone->GetActivePolymorphPerkSubstitute(creature, sheepModel))
+            {
+                patchDisplay(sheepModel);
+                return;
+            }
+
             uint32 nativeDisplay = 0;
             if (sSmartstone->GetActiveMinionPerkSubstitute(creature, nativeDisplay)
                 && target->GetPlayerSetting(CostumeMiscNamespace, SETTING_HIDE_MINIONS).value)
             {
                 patchDisplay(nativeDisplay);
+
+                // Show the minion's own gear (template equipment id 1) instead of a variant's weapons.
+                int8 equipmentId = 1;
+                EquipmentInfo const* gear = sObjectMgr->GetEquipmentInfo(creature->GetEntry(), equipmentId);
+                for (uint8 slot = 0; slot < MAX_EQUIPMENT_ITEMS; ++slot)
+                {
+                    auto pos = posPointers.other.find(UNIT_VIRTUAL_ITEM_SLOT_ID + slot);
+                    if (pos != posPointers.other.end())
+                        valuesUpdateBuf.put(pos->second, uint32(gear ? gear->ItemEntry[slot] : 0));
+                }
             }
         }
     }

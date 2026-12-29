@@ -9,11 +9,20 @@
 #include "GameTime.h"
 #include "Map.h"
 #include "ObjectMgr.h"
+#include "Pet.h"
 #include "ScriptMgr.h"
 #include "Smartstone.h"
+#include "SpellAuras.h"
+#include "SpellHistory.h"
+#include "SpellInfo.h"
 #include "SpellMgr.h"
 #include "StringConvert.h"
 #include "Player.h"
+#include "Containers.h"
+#include "Random.h"
+#include <algorithm>
+#include <array>
+#include <vector>
 
 Smartstone* Smartstone::instance()
 {
@@ -132,6 +141,7 @@ void Smartstone::LoadPerks()
 
     Perks.clear();
     PerkScaleOverrides.clear();
+    PolymorphSkins.clear();
 
     if (result)
     {
@@ -154,6 +164,9 @@ void Smartstone::LoadPerks()
             // so one model can carry different scales per render context.
             if (perkData.Value && perkData.Scale > 0.0f)
                 PerkScaleOverrides[PerkScaleKey(perkData.Effect, perkData.Value)] = perkData.Scale;
+
+            if (perkData.Effect == PERK_EFFECT_MAGE_POLYMORPH && perkData.Value)
+                PolymorphSkins.emplace_back(perkData.Id, perkData.Value);
 
             MenuItems[perkData.Category].push_back(MenuItem{
                 perkData.Id,
@@ -606,8 +619,53 @@ void Smartstone::ApplyCostume(Player* player, uint32 costumeId)
     }
 }
 
-// Spirit Wolves summoned by Feral Spirit (see mod_smartstone_spells.cpp).
-static constexpr uint32 FERAL_SPIRIT_WOLF_ENTRY = 29264;
+enum SmartstonePerkMinionEntry : uint32
+{
+    NPC_FERAL_SPIRIT_WOLF       = 29264,
+    NPC_DK_GHOUL                = 26125, // Raise Dead, as guardian or Master of Ghouls pet
+    NPC_DK_ARMY_GHOUL           = 24207,
+    NPC_WATER_ELEMENTAL         = 510,
+    NPC_WATER_ELEMENTAL_GLYPHED = 37994, // Glyph of Eternal Water
+};
+
+// Army of the Dead skins whose summons each roll their own look and weapons,
+// keyed by the perk's displayId (smartstone_perks.Value).
+// Every look is equally likely, so the armed / unarmed list sizes set the mix.
+struct ArmySkin
+{
+    uint32 PerkDisplay;
+    std::vector<uint32> ArmedDisplays;   // roll one of Weapons
+    std::vector<uint32> UnarmedDisplays; // models that can't hold weapons
+    std::vector<std::pair<uint32, uint32>> Weapons; // main hand, off hand
+};
+
+static std::array<ArmySkin, 4> const ArmySkins = { {
+    // Dead: gray / white murlocs with Vile Fin style rusty gear.
+    { 346, { 346, 531, 540, 3619, 3940 }, { }, { { 2023, 0 }, { 1895, 0 }, { 1900, 2053 }, { 3368, 0 } } },
+    // Living: green / blue Elwynn murlocs with their own weapons.
+    { 441, { 441, 527, 1994, 617, 983, 1305 }, { }, { { 1895, 0 }, { 2184, 0 }, { 1897, 0 }, { 2695, 0 }, { 2023, 0 } } },
+    // Tiny: Murky and the other baby murlocs.
+    { 15369, { }, { 15369, 15394, 15395, 15396, 15397, 15398 }, { } },
+    // Depths: naga myrmidons with tridents / spears / swords, plus sea turtles (2:1).
+    { 4762, { 4762, 4036, 6748, 22876 }, { 1244, 27690 }, { { 5746, 0 }, { 12063, 0 }, { 5745, 0 }, { 2023, 0 }, { 1899, 1896 } } },
+} };
+
+static ArmySkin const* FindArmySkin(uint32 perkDisplay)
+{
+    auto it = std::find_if(ArmySkins.begin(), ArmySkins.end(),
+        [perkDisplay](ArmySkin const& skin) { return skin.PerkDisplay == perkDisplay; });
+    return it != ArmySkins.end() ? &*it : nullptr;
+}
+
+// Pets keep a direct owner pointer, which still resolves while the pet is
+// being added to the world; the GUID lookup needs the owner on the same map.
+static Player* GetMinionOwner(Creature const* minion)
+{
+    if (minion->IsPet())
+        return static_cast<Pet const*>(minion)->GetOwner();
+
+    return minion->GetCharmerOrOwnerPlayerOrPlayerItself();
+}
 
 // Form -> (slot, namespace, spell), mirroring spell_smartstone_form_display_override.
 bool Smartstone::GetActiveFormPerkSubstitute(Player* player, uint32& canonicalModel) const
@@ -636,7 +694,7 @@ bool Smartstone::GetActiveFormPerkSubstitute(Player* player, uint32& canonicalMo
 
     uint32 overrideDisplay = isShaman
         ? GetShamanFormDisplay(player, slot)
-        : GetDruidFormDisplay(player, slot);
+        : ResolveFormDisplay(player, GetDruidFormDisplay(player, slot));
     if (!overrideDisplay)
         return false;
 
@@ -648,28 +706,175 @@ bool Smartstone::GetActiveFormPerkSubstitute(Player* player, uint32& canonicalMo
     return canonicalModel != 0;
 }
 
+uint32 Smartstone::GetMinionPerkDisplay(Creature const* minion, uint8& effect) const
+{
+    if (!minion)
+        return 0;
+
+    // Entry gate first so unrelated creatures skip the owner lookup.
+    uint32 const entry = minion->GetEntry();
+    int32 const warlockSlot = Smartstone::GetWarlockPetSlotForEntry(entry);
+    if (warlockSlot >= 0)
+        effect = PERK_EFFECT_WARLOCK_PET_IMP + static_cast<uint8>(warlockSlot);
+    else
+    {
+        switch (entry)
+        {
+            case NPC_FERAL_SPIRIT_WOLF:       effect = PERK_EFFECT_SHAMAN_FERAL_SPIRIT;  break;
+            case NPC_DK_GHOUL:                effect = PERK_EFFECT_DK_GHOUL;             break;
+            case NPC_DK_ARMY_GHOUL:           effect = PERK_EFFECT_DK_ARMY_OF_THE_DEAD;  break;
+            case NPC_WATER_ELEMENTAL:
+            case NPC_WATER_ELEMENTAL_GLYPHED: effect = PERK_EFFECT_MAGE_WATER_ELEMENTAL; break;
+            default:                          return 0;
+        }
+    }
+
+    Player* owner = GetMinionOwner(minion);
+    if (!owner)
+        return 0;
+
+    switch (effect)
+    {
+        case PERK_EFFECT_SHAMAN_FERAL_SPIRIT:  return GetShamanGuardianDisplay(owner, SHAMAN_GUARDIAN_FERAL_SPIRIT);
+        case PERK_EFFECT_DK_GHOUL:             return GetDeathKnightGuardianDisplay(owner, DK_GUARDIAN_GHOUL);
+        case PERK_EFFECT_DK_ARMY_OF_THE_DEAD:  return GetDeathKnightGuardianDisplay(owner, DK_GUARDIAN_ARMY_OF_THE_DEAD);
+        case PERK_EFFECT_MAGE_WATER_ELEMENTAL: return GetMageGuardianDisplay(owner, MAGE_GUARDIAN_WATER_ELEMENTAL);
+        default:                               return GetWarlockPetDisplay(owner, static_cast<uint8>(warlockSlot));
+    }
+}
+
+void Smartstone::RefreshMinionPerkDisplay(Creature* minion) const
+{
+    uint8 effect = PERK_EFFECT_NONE;
+    uint32 displayId = GetMinionPerkDisplay(minion, effect);
+    if (!effect)
+        return;
+
+    if (Player* owner = GetMinionOwner(minion))
+        if (owner->InBattleground() || owner->InArena())
+            displayId = 0;
+
+    if (!displayId)
+    {
+        if (minion->GetDisplayId() != minion->GetNativeDisplayId())
+        {
+            minion->SetDisplayId(minion->GetNativeDisplayId(), minion->GetNativeObjectScale());
+            // Summons have no spawn data, so their gear is template equipment id 1.
+            minion->LoadEquipment(0, true);
+            minion->LoadEquipment();
+        }
+        return;
+    }
+
+    ArmySkin const* armySkin = FindArmySkin(displayId);
+    if (!armySkin)
+    {
+        minion->SetDisplayId(displayId, GetEffectivePerkScale(effect, displayId));
+        return;
+    }
+
+    // Refreshes run for every controlled minion on each summon tick; keep an
+    // already rolled look instead of re-rolling the whole army.
+    if (IsMinionPerkModel(displayId, minion->GetDisplayId()))
+        return;
+
+    std::size_t const armedCount = armySkin->ArmedDisplays.size();
+    std::size_t const roll = urand(0, armedCount + armySkin->UnarmedDisplays.size() - 1);
+    bool const armed = roll < armedCount;
+
+    uint32 const look = armed ? armySkin->ArmedDisplays[roll] : armySkin->UnarmedDisplays[roll - armedCount];
+    minion->SetDisplayId(look, GetEffectivePerkScale(effect, displayId));
+
+    std::pair<uint32, uint32> weapons = { 0, 0 };
+    if (armed && !armySkin->Weapons.empty())
+        weapons = Acore::Containers::SelectRandomContainerElement(armySkin->Weapons);
+
+    minion->SetVirtualItem(0, weapons.first);
+    minion->SetVirtualItem(1, weapons.second);
+}
+
+bool Smartstone::IsMinionPerkModel(uint32 skinDisplay, uint32 shownDisplay) const
+{
+    if (shownDisplay == skinDisplay)
+        return true;
+
+    ArmySkin const* armySkin = FindArmySkin(skinDisplay);
+    if (!armySkin)
+        return false;
+
+    auto contains = [shownDisplay](std::vector<uint32> const& displays)
+    {
+        return std::find(displays.begin(), displays.end(), shownDisplay) != displays.end();
+    };
+    return contains(armySkin->ArmedDisplays) || contains(armySkin->UnarmedDisplays);
+}
+
+void Smartstone::RefreshControlledMinionPerkDisplays(Unit* owner) const
+{
+    for (Unit* controlled : owner->m_Controlled)
+        if (Creature* minion = controlled ? controlled->ToCreature() : nullptr)
+            RefreshMinionPerkDisplay(minion);
+}
+
+uint32 Smartstone::GetPolymorphSkin(Player* mage) const
+{
+    if (!GetMageSpellDisplay(mage, MAGE_SPELL_WILD_POLYMORPH))
+        return GetMageSpellDisplay(mage, MAGE_SPELL_POLYMORPH);
+
+    if (PolymorphSkins.empty())
+        return 0;
+
+    return Acore::Containers::SelectRandomContainerElement(PolymorphSkins).second;
+}
+
+bool Smartstone::IsPerkUnlocked(Player* player, uint32 perkId) const
+{
+    if (GetPerkData(perkId).Effect != PERK_EFFECT_MAGE_WILD_POLYMORPH)
+        return IsServiceAvailable(player, "#perk", perkId);
+
+    // Wild Polymorph has no unlock of its own: owning every Polymorph skin enables it.
+    return !PolymorphSkins.empty()
+        && std::all_of(PolymorphSkins.begin(), PolymorphSkins.end(),
+            [this, player](std::pair<uint32, uint32> const& skin) { return IsServiceAvailable(player, "#perk", skin.first); });
+}
+
+bool Smartstone::GetActivePolymorphPerkSubstitute(Unit* unit, uint32& sheepModel) const
+{
+    uint32 const spellId = unit->getTransForm();
+    if (!IsSheepPolymorph(spellId))
+        return false;
+
+    Aura const* aura = unit->GetAura(spellId);
+    Unit* caster = aura ? aura->GetCaster() : nullptr;
+    Player* mage = caster ? caster->ToPlayer() : nullptr;
+    if (!mage)
+        return false;
+
+    uint32 const shown = unit->GetDisplayId();
+    bool skinned = false;
+    if (GetMageSpellDisplay(mage, MAGE_SPELL_WILD_POLYMORPH))
+        skinned = std::any_of(PolymorphSkins.begin(), PolymorphSkins.end(),
+            [shown](std::pair<uint32, uint32> const& skin) { return skin.second == shown; });
+    else if (uint32 const skin = GetMageSpellDisplay(mage, MAGE_SPELL_POLYMORPH))
+        skinned = shown == skin;
+
+    if (!skinned)
+        return false;
+
+    CreatureTemplate const* sheep = sObjectMgr->GetCreatureTemplate(aura->GetSpellInfo()->Effects[EFFECT_1].MiscValue);
+    CreatureModel const* model = sheep ? sheep->GetFirstValidModel() : nullptr;
+    sheepModel = model ? model->CreatureDisplayID : 0;
+    return sheepModel != 0;
+}
+
 bool Smartstone::GetActiveMinionPerkSubstitute(Creature* creature, uint32& nativeDisplay) const
 {
-    if (!creature)
-        return false;
-
-    // Entry gate first — most creatures are neither pets nor spirit wolves.
-    uint32 entry = creature->GetEntry();
-    int32 wpSlot = Smartstone::GetWarlockPetSlotForEntry(entry);
-    if (wpSlot < 0 && entry != FERAL_SPIRIT_WOLF_ENTRY)
-        return false;
-
-    Player* owner = creature->GetCharmerOrOwnerPlayerOrPlayerItself();
-    if (!owner)
-        return false;
-
-    uint32 overrideDisplay = (wpSlot >= 0)
-        ? GetWarlockPetDisplay(owner, static_cast<uint8>(wpSlot))
-        : GetShamanGuardianDisplay(owner, SHAMAN_GUARDIAN_FERAL_SPIRIT);
+    uint8 effect = PERK_EFFECT_NONE;
+    uint32 overrideDisplay = GetMinionPerkDisplay(creature, effect);
     if (!overrideDisplay)
         return false;
 
-    if (creature->GetDisplayId() != overrideDisplay)
+    if (!IsMinionPerkModel(overrideDisplay, creature->GetDisplayId()))
         return false;
 
     nativeDisplay = creature->GetNativeDisplayId();
@@ -702,7 +907,7 @@ void Smartstone::RefreshSmartstoneVisibilityFor(Player* observer) const
         if (pInRange)
         {
             uint32 canonical = 0;
-            if (GetCurrentCostume(p) || GetActiveFormPerkSubstitute(p, canonical))
+            if (GetCurrentCostume(p) || GetActiveFormPerkSubstitute(p, canonical) || GetActivePolymorphPerkSubstitute(p, canonical))
                 p->SendUpdateToPlayer(observer);
         }
 
@@ -741,7 +946,7 @@ void Smartstone::SetCostumeCooldown(Player* player, uint32 costumeId)
     }
     else
     {
-        player->AddSpellCooldown(90002, 0, 30 * MINUTE * IN_MILLISECONDS);
+        player->GetSpellHistory()->AddCooldown(90002, 0, 30min);
     }
 }
 
@@ -756,7 +961,7 @@ bool Smartstone::HasCostumeCooldown(Player* player, uint32 costumeId) const
         return expireTime > GameTime::GetGameTime().count();
     }
 
-    return player->HasSpellCooldown(90002);
+    return player->GetSpellHistory()->HasCooldown(90002);
 }
 
 uint32 Smartstone::GetCostumeCooldownRemaining(Player* player, uint32 costumeId) const
@@ -771,7 +976,7 @@ uint32 Smartstone::GetCostumeCooldownRemaining(Player* player, uint32 costumeId)
         return expireTime > now ? expireTime - now : 0;
     }
 
-    return player->GetSpellCooldownDelay(90002) / 1000;
+    return player->GetSpellHistory()->GetRemainingCooldown(90002) / 1000;
 }
 
 bool Smartstone::IsInCostumeGracePeriod(Player* player, uint32 costumeId) const
@@ -813,7 +1018,7 @@ bool Smartstone::IsInCostumeGracePeriod(Player* player, uint32 costumeId) const
     }
 
     // Shared-cooldown mode (spell 90002, hardcoded 30min).
-    uint32 cooldownRemaining = player->GetSpellCooldownDelay(90002) / 1000;
+    uint32 cooldownRemaining = player->GetSpellHistory()->GetRemainingCooldown(90002) / 1000;
     if (!cooldownRemaining)
         return false;
 

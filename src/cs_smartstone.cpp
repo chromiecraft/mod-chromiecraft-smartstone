@@ -24,6 +24,7 @@
 #include "Player.h"
 #include "ScriptMgr.h"
 #include "Smartstone.h"
+#include "SpellHistory.h"
 #include "SpellMgr.h"
 #include "StringConvert.h"
 #include "Timer.h"
@@ -646,9 +647,9 @@ public:
         {
             if (player)
             {
-                if (player->HasSpellCooldown(90002))
+                if (player->GetSpellHistory()->HasCooldown(90002))
                 {
-                    uint32 remaining = player->GetSpellCooldownDelay(90002) / 1000;
+                    uint32 remaining = player->GetSpellHistory()->GetRemainingCooldown(90002) / 1000;
                     handler->PSendModuleSysMessage(ModName, LANG_MOD_ALL_COOLDOWN_REMAINING, remaining / 60, remaining % 60);
                     found = true;
                 }
@@ -958,7 +959,7 @@ public:
 
                 sSmartstone->LoadAccountSettings(accountId);
 
-                if (sSmartstone->GetAccountSetting(accountId, serviceType, id).IsEnabled() == add)
+                if (sSmartstone->GetAccountSetting(accountId, serviceType, settingId).IsEnabled() == add)
                 {
                     sendDupError(costume.Description);
                     LOG_ERROR("smartstone", "HandleSmartStoneUnlockServiceCommand: The costume {} is already {} for player {}.", id, add ? "unlocked" : "locked", playerName);
@@ -968,7 +969,8 @@ public:
                 sSmartstone->UpdateAccountSetting(accountId, serviceType, settingId, add);
                 sendSuccess(costume.Description);
 
-                if (!target)
+                // Another character of the account may be online and using the cache
+                if (!sWorldSessionMgr->FindSession(accountId))
                     sSmartstone->ClearAccountSettings(accountId);
                 break;
             }
@@ -1059,7 +1061,7 @@ public:
                 sSmartstone->UpdateAccountSetting(accountId, perkSlot, perk.Id, add);
                 sendSuccess(perk.Title);
 
-                if (!target)
+                if (!sWorldSessionMgr->FindSession(accountId))
                     sSmartstone->ClearAccountSettings(accountId);
                 break;
             }
@@ -1120,7 +1122,7 @@ public:
 
                 uint32 settingId = sSmartstone->GetShortId(id, serviceType);
 
-                if (sSmartstone->GetAccountSetting(accountId, serviceType, id).IsEnabled() == add)
+                if (sSmartstone->GetAccountSetting(accountId, serviceType, settingId).IsEnabled() == add)
                 {
                     sendDupError(costume.Description);
                     LOG_ERROR("smartstone", "HandleSmartStoneUnlockAccountCommand: The costume {} is already {} for account {}.", id, add ? "unlocked" : "locked", accountName);
@@ -1491,7 +1493,7 @@ public:
         }
         else
         {
-            cooldownRemaining = player->GetSpellCooldownDelay(90002) / 1000;
+            cooldownRemaining = player->GetSpellHistory()->GetRemainingCooldown(90002) / 1000;
             cooldownActive = cooldownRemaining > 0;
             cooldownTotal = std::chrono::duration_cast<std::chrono::seconds>(30min).count();
         }
