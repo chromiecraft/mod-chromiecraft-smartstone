@@ -6,6 +6,7 @@
 #include "BattlefieldMgr.h"
 #include "Chat.h"
 #include "Creature.h"
+#include "DatabaseEnv.h"
 #include "GameTime.h"
 #include "Map.h"
 #include "ObjectMgr.h"
